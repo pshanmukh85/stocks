@@ -1,7 +1,6 @@
-streamlit
+streamlit>=1.37.0
 yfinance>=0.2.50
 pandas
 numpy
 scikit-learn
 matplotlib
-vaderSentiment
