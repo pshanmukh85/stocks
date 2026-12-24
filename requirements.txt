@@ -1,6 +1,11 @@
-streamlit>=1.37.0
-yfinance>=0.2.50
-pandas
-numpy
-scikit-learn
-matplotlib
+streamlit>=1.50
+yfinance>=0.2.54
+pandas>=2.1
+numpy>=1.26
+scikit-learn>=1.4
+xgboost>=2.0
+plotly>=5.20
+transformers>=4.40
+torch>=2.2
+feedparser>=6.0
+requests>=2.31
