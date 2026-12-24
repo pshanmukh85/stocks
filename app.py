@@ -1,308 +1,331 @@
+"""Live High-Probability Growth Screener. Run: streamlit run app.py"""
+from datetime import datetime, time, timedelta, timezone
+from urllib.parse import quote_plus
+from zoneinfo import ZoneInfo
+
+import feedparser
 import numpy as np
 import pandas as pd
-import yfinance as yf
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
+import plotly.graph_objects as go
+import requests
 import streamlit as st
-from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+import yfinance as yf
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.model_selection import TimeSeriesSplit
+from xgboost import XGBClassifier
 
-st.set_page_config(page_title="Live Intraday Stock AI", page_icon="⚡", layout="centered")
-
-st.title("⚡ Live Intraday Stock AI")
-st.caption("Predicts +10m, +30m, +1h, +3h, and today's closing price using 5-minute live candles.")
-
-FEATURES = [
-    "ret_1", "ret_2", "ret_6", "ret_12",
-    "ema_12_ratio", "ema_36_ratio", "vwap_ratio",
-    "from_day_open", "volatility_12", "vol_ratio",
-    "rsi_14", "body_ratio", "day_progress"
-]
-
-HORIZONS = [
-    ("10 min", 2, 10),
-    ("30 min", 6, 30),
-    ("1 hour", 12, 60),
-    ("3 hours", 36, 180),
-]
+NIFTY = [f"{s}.NS" for s in (
+    "RELIANCE TCS HDFCBANK ICICIBANK INFY SBIN LT BHARTIARTL ITC BAJFINANCE "
+    "HINDUNILVR KOTAKBANK AXISBANK HCLTECH MARUTI SUNPHARMA TITAN M&M NTPC "
+    "ULTRACEMCO ASIANPAINT WIPRO POWERGRID ADANIENT TATASTEEL").split()]
+US = ("AAPL NVDA MSFT AMZN META GOOGL TSLA AMD AVGO NFLX CRM ORCL ADBE INTC "
+      "QCOM MU CSCO IBM JPM V MA COST LLY UNH WMT").split()
+MIN_LABELED_ROWS = 750
 
 
-def resolve_ticker(query: str):
-    if "." in query or query.startswith("^"):
-        return query.upper(), query.upper()
-    try:
-        results = yf.Search(query, max_results=5).quotes
-        stocks = [q for q in results if q.get("quoteType") == "EQUITY"]
-        pick = stocks[0] if stocks else results[0]
-        ticker = pick["symbol"]
-        name = pick.get("shortname") or pick.get("longname") or ticker
-        return ticker, name
-    except Exception:
-        return query.upper(), query.upper()
+# ---------- Data ----------
+@st.cache_data(ttl=900, show_spinner=False)
+def download(tickers: tuple) -> dict:
+    raw = yf.download(list(tickers), period="10y", auto_adjust=True,
+                      group_by="ticker", threads=True, progress=False)
+    out = {}
+    for t in tickers:
+        if t in raw.columns.get_level_values(0):
+            df = raw[t].dropna(subset=["Close", "High", "Low", "Volume"])
+            if not df.empty:
+                out[t] = df
+    return out
 
 
-def clean_df(df: pd.DataFrame) -> pd.DataFrame:
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    return df.dropna(subset=["Open", "High", "Low", "Close"]).copy()
-
-
-def build_features(df: pd.DataFrame, typical_bars: int) -> pd.DataFrame:
-    df = df.copy()
-    df["date"] = df.index.date
-
-    # Short-term momentum (5m, 10m, 30m, 1h)
-    df["ret_1"] = df["Close"].pct_change(1)
-    df["ret_2"] = df["Close"].pct_change(2)
-    df["ret_6"] = df["Close"].pct_change(6)
-    df["ret_12"] = df["Close"].pct_change(12)
-
-    # Trend vs moving averages
-    ema_12 = df["Close"].ewm(span=12, adjust=False).mean()
-    ema_36 = df["Close"].ewm(span=36, adjust=False).mean()
-    df["ema_12_ratio"] = df["Close"] / ema_12 - 1
-    df["ema_36_ratio"] = df["Close"] / ema_36 - 1
-
-    # Intraday VWAP (Volume-Weighted Average Price)
-    cum_vol = df.groupby("date")["Volume"].cumsum()
-    cum_pv = (df["Close"] * df["Volume"]).groupby(df["date"]).cumsum()
-    vwap = np.where(cum_vol > 0, cum_pv / cum_vol, df["Close"])
-    df["vwap_ratio"] = df["Close"] / vwap - 1
-
-    # Move since today's opening bell
-    day_open = df.groupby("date")["Open"].transform("first")
-    df["from_day_open"] = df["Close"] / day_open - 1
-
-    # Volatility, volume spike, RSI, candle body
-    df["volatility_12"] = df["ret_1"].rolling(12).std()
-    df["vol_ratio"] = df["Volume"] / (df["Volume"].rolling(20).mean() + 1e-9)
-
-    delta = df["Close"].diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    df["rsi_14"] = 100 - (100 / (1 + gain / (loss + 1e-9)))
-
-    candle_range = (df["High"] - df["Low"]).replace(0, np.nan)
-    df["body_ratio"] = (df["Close"] - df["Open"]) / candle_range
-
-    # How far along we are in the trading day (0.0 = open, 1.0 = close)
-    bar_num = df.groupby("date").cumcount()
-    df["day_progress"] = (bar_num / typical_bars).clip(0.0, 1.0)
+def completed_bars(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    """Drop today's unfinished candle so partial volume/range can't distort features."""
+    indian = ticker.endswith((".NS", ".BO"))
+    now = datetime.now(ZoneInfo("Asia/Kolkata" if indian else "America/New_York"))
+    close_at = time(15, 45) if indian else time(16, 15)
+    if df.index[-1].date() == now.date() and now.time() < close_at:
+        return df.iloc[:-1]
     return df
 
 
-def fit_pair(X: pd.DataFrame, y_ret: pd.Series):
-    y_up = (y_ret > 0).astype(int)
-    reg = HistGradientBoostingRegressor(
-        max_depth=3, learning_rate=0.05, max_iter=120, min_samples_leaf=30, random_state=42
-    )
-    reg.fit(X, y_ret)
+# ---------- Features and target ----------
+def make_features(df: pd.DataFrame) -> pd.DataFrame:
+    c, h, l, v = df["Close"], df["High"], df["Low"], df["Volume"]
+    f = pd.DataFrame(index=df.index)
+    for n in (1, 3, 5, 10, 20):
+        f[f"ret_{n}"] = c.pct_change(n)
+    for n in (5, 10, 20, 50, 200):
+        f[f"sma_{n}"] = c / c.rolling(n).mean() - 1
 
-    clf = None
-    if y_up.nunique() == 2:
-        clf = HistGradientBoostingClassifier(
-            max_depth=3, learning_rate=0.05, max_iter=120, min_samples_leaf=30, random_state=42
-        )
-        clf.fit(X, y_up)
+    delta = c.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    f["rsi"] = 100 * gain / (gain + loss)
 
-    typical_move = float(y_ret.abs().quantile(0.75))
-    return {"reg": reg, "clf": clf, "cap": max(typical_move * 2.5, 0.002)}
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    signal = macd.ewm(span=9, adjust=False).mean()
+    f["macd"], f["macd_hist"] = macd / c, (macd - signal) / c
+
+    mid, sd = c.rolling(20).mean(), c.rolling(20).std()
+    f["bb_pos"] = (c - (mid - 2 * sd)) / (4 * sd)
+
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    f["atr_pct"] = tr.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean() / c
+    f["vol_ratio"] = v / v.rolling(20).mean()
+    return f.replace([np.inf, -np.inf], np.nan)
 
 
-# Cache trained models for 30 minutes so live refreshes stay instant
-@st.cache_resource(ttl=1800, show_spinner=False)
-def train_intraday_models(ticker: str):
-    raw = yf.download(ticker, period="60d", interval="5m", auto_adjust=True, progress=False)
-    df = clean_df(raw)
+def make_target(close: pd.Series, horizon: int, gain: float) -> pd.Series:
+    """1 if the highest close in days t+1..t+H reaches the target; NaN for the last H rows."""
+    future_max = close[::-1].rolling(horizon).max()[::-1].shift(-1)
+    y = (future_max >= close * (1 + gain)).astype(float)
+    return y.where(future_max.notna())
 
-    if df.empty or len(df) < 300:
-        raise ValueError(
-            f"Not enough 5-minute price data for '{ticker}'. "
-            "For Indian stocks, add .NS (e.g., RELIANCE.NS, TCS.NS)."
-        )
 
-    typical_bars = max(int(df.groupby(df.index.date).size().median()), 10)
-    df = build_features(df, typical_bars)
+# ---------- Model ----------
+def fit_calibrated(X: pd.DataFrame, y: pd.Series, horizon: int):
+    """Chronological folds with an H-day gap, so training labels never overlap calibration."""
+    splits = [(tr, cal) for tr, cal in TimeSeriesSplit(n_splits=4, gap=horizon).split(X)
+              if y.iloc[tr].nunique() == 2 and y.iloc[cal].nunique() == 2]
+    if not splits:
+        return None
+    base = XGBClassifier(n_estimators=150, max_depth=3, learning_rate=0.03,
+                         subsample=0.8, colsample_bytree=0.8, min_child_weight=10,
+                         reg_lambda=5.0, eval_metric="logloss", n_jobs=2, random_state=42)
+    model = CalibratedClassifierCV(base, method="sigmoid", cv=splits, ensemble=True)
+    return model.fit(X, y)
 
-    models = {}
 
-    # 1. Train models for +10m, +30m, +1h, +3h (same-day moves only)
-    for label, steps, _ in HORIZONS:
-        future_close = df.groupby("date")["Close"].shift(-steps)
-        target_ret = (future_close / df["Close"]) - 1
-        sub = df[FEATURES].copy()
-        sub["target"] = target_ret
-        sub = sub.dropna()
-        if len(sub) >= 100:
-            models[label] = fit_pair(sub[FEATURES], sub["target"])
+@st.cache_data(ttl=900, show_spinner=False, max_entries=500)
+def score_ticker(df: pd.DataFrame, horizon: int, gain: float):
+    X = make_features(df)
+    data = X.assign(y=make_target(df["Close"], horizon, gain))
+    labeled = data.dropna()
+    latest = X.iloc[[-1]]
+    if len(labeled) < MIN_LABELED_ROWS or latest.isna().any(axis=None):
+        return None
 
-    # 2. Train Closing Price model on completed past trading days only
-    latest_date = df["date"].max()
-    day_counts = df.groupby("date")["Close"].transform("count")
-    past_full = df[(df["date"] < latest_date) & (day_counts >= int(0.8 * typical_bars))].copy()
-    if len(past_full) >= 100:
-        day_close = past_full.groupby("date")["Close"].transform("last")
-        past_full["target_close"] = (day_close / past_full["Close"]) - 1
-        sub = past_full[past_full["day_progress"] < 0.98][FEATURES + ["target_close"]].dropna()
-        if len(sub) >= 100:
-            models["Closing Price"] = fit_pair(sub[FEATURES], sub["target_close"])
+    cols = list(X.columns)
+    cut = int(len(labeled) * 0.8)
+    train, test = labeled.iloc[:cut - horizon], labeled.iloc[cut:]  # purge H rows
+    test_model = fit_calibrated(train[cols], train["y"].astype(int), horizon)
+    live_model = fit_calibrated(labeled[cols], labeled["y"].astype(int), horizon)
+    if test_model is None or live_model is None:
+        return None
 
-    currency_map = {"USD": "$", "INR": "₹", "EUR": "€", "GBP": "£"}
+    return {
+        "prob": float(live_model.predict_proba(latest)[0, 1]),
+        "test_prob": test_model.predict_proba(test[cols])[:, 1],
+        "test_y": test["y"].to_numpy(),
+        "as_of": df.index[-1].date(),
+    }
+
+
+def test_stats(result: dict, threshold: float, horizon: int) -> dict:
+    hits = result["test_prob"] >= threshold
+    positions = np.flatnonzero(hits)
+    episodes, last = 0, -horizon
+    for p in positions:  # count signals whose forward windows don't overlap
+        if p - last >= horizon:
+            episodes, last = episodes + 1, p
+    return {
+        "precision": float(result["test_y"][hits].mean()) if len(positions) else np.nan,
+        "signals": len(positions),
+        "episodes": episodes,
+        "base_rate": float(result["test_y"].mean()),
+    }
+
+
+# ---------- News and FinBERT ----------
+@st.cache_resource(show_spinner="Loading FinBERT...")
+def load_finbert():
+    from transformers import pipeline
+    return pipeline("text-classification", model="ProsusAI/finbert", top_k=None)
+
+
+def fetch_headlines(ticker: str) -> list:
+    items = []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
     try:
-        curr = yf.Ticker(ticker).fast_info.get("currency", "")
+        for n in yf.Ticker(ticker).news or []:
+            c = n.get("content", n)
+            when = pd.to_datetime(c.get("pubDate"), utc=True, errors="coerce")
+            if pd.isna(when) and n.get("providerPublishTime"):
+                when = pd.to_datetime(n["providerPublishTime"], unit="s", utc=True)
+            link = (c.get("canonicalUrl") or {}).get("url") or c.get("link", "")
+            if c.get("title") and pd.notna(when) and when >= cutoff:
+                items.append({"title": c["title"], "link": link, "source": "Yahoo"})
     except Exception:
-        curr = ""
-    sym = currency_map.get(curr, f"{curr} " if curr else "")
+        pass  # Google News is still tried
+    try:
+        symbol = ticker.split(".")[0]
+        region = "hl=en-IN&gl=IN&ceid=IN:en" if ticker.endswith(".NS") else "hl=en-US&gl=US&ceid=US:en"
+        url = f"https://news.google.com/rss/search?q={quote_plus(symbol + ' stock when:7d')}&{region}"
+        feed = feedparser.parse(requests.get(url, timeout=8).content)
+        items += [{"title": e.title, "link": e.link, "source": "Google News"}
+                  for e in feed.entries[:15]]
+    except Exception:
+        pass
+    unique = {i["title"].lower(): i for i in items}
+    return list(unique.values())[:20]
 
-    return {"models": models, "typical_bars": typical_bars, "sym": sym, "curr": curr}
+
+@st.cache_data(ttl=900, show_spinner=False)
+def news_sentiment(ticker: str):
+    """Mean of P(positive) - P(negative) across headlines."""
+    items = fetch_headlines(ticker)
+    if not items:
+        return None, []
+    outputs = load_finbert()([i["title"] for i in items], truncation=True, batch_size=16)
+    for item, scores in zip(items, outputs):
+        p = {s["label"].lower(): s["score"] for s in scores}
+        item["score"] = p["positive"] - p["negative"]
+    return float(np.mean([i["score"] for i in items])), items
 
 
-def predict_from_live(ticker: str, bundle: dict):
-    # Fetch only the last 5 days of 5-minute candles for fast live updates
-    raw = yf.download(ticker, period="5d", interval="5m", auto_adjust=True, progress=False)
-    live_df = clean_df(raw)
-    if live_df.empty:
-        raise ValueError("Could not fetch live candles right now. Try refreshing again.")
+def describe(score):
+    if score is None:
+        return "No news", "Technical only"
+    if score < -0.15:
+        return "Bearish", "News Warning"
+    if score > 0.15:
+        return "Bullish", "Aligned Bullish"
+    return "Neutral", "Neutral News"
 
-    live_df = build_features(live_df, bundle["typical_bars"])
-    latest_X = live_df[FEATURES].iloc[[-1]]
-    latest_price = float(live_df["Close"].iloc[-1])
-    latest_ts = live_df.index[-1]
 
-    if latest_ts.tzinfo is not None:
-        age_mins = (pd.Timestamp.now(tz=latest_ts.tz) - latest_ts).total_seconds() / 60
+# ---------- UI ----------
+st.set_page_config(page_title="Growth Screener", layout="wide")
+st.title("Live High-Probability Growth Screener")
+st.warning("Probabilities reflect historical patterns. They are not financial advice "
+           "or guaranteed returns.")
+
+with st.sidebar:
+    choice = st.selectbox("Watchlist", ["NIFTY 50 (top 25)", "US Tech / S&P Leaders", "Custom Tickers"])
+    if choice == "Custom Tickers":
+        text = st.text_input("Tickers, comma-separated", "AAPL, RELIANCE.NS")
+        tickers = tuple(dict.fromkeys(t.strip().upper() for t in text.split(",") if t.strip()))
     else:
-        age_mins = 0.0
+        tickers = tuple(NIFTY if choice.startswith("NIFTY") else US)
+    gain_pct = st.slider("Minimum Growth Target (%)", 1.0, 20.0, 5.0, 0.5)
+    min_prob = st.slider("Minimum Probability (%)", 50, 85, 60) / 100
+    horizon = st.select_slider("Horizon (Trading Days)", [5, 10, 15, 20], value=15)
+    top_n = st.slider("Stocks to check with FinBERT", 5, 8, 8)
+    scan = st.button("Scan Live Market", type="primary", width="stretch")
 
-    results = []
-    ordered_keys = [h[0] for h in HORIZONS] + ["Closing Price"]
-    for label in ordered_keys:
-        if label not in bundle["models"]:
-            continue
-        m = bundle["models"][label]
-        pred_ret = float(np.clip(m["reg"].predict(latest_X)[0], -m["cap"], m["cap"]))
-        prob_up = float(m["clf"].predict_proba(latest_X)[0][1]) if m["clf"] else (0.55 if pred_ret > 0 else 0.45)
+settings = (tickers, gain_pct, horizon)
 
-        if prob_up >= 0.53 and pred_ret > 0:
-            direction, conf = "UP", prob_up * 100
-        elif prob_up <= 0.47 and pred_ret < 0:
-            direction, conf = "DOWN", (1 - prob_up) * 100
-        else:
-            direction, conf = "FLAT", max(prob_up, 1 - prob_up) * 100
-
-        results.append({
-            "horizon": label,
-            "price": latest_price * (1 + pred_ret),
-            "pct": pred_ret,
-            "direction": direction,
-            "conf": conf,
-        })
-
-    return live_df, latest_price, latest_ts, age_mins, results
-
-
-# --- Search Form ---
-if "active_ticker" not in st.session_state:
-    st.session_state.active_ticker = None
-    st.session_state.active_name = None
-
-with st.form("search_form"):
-    c1, c2 = st.columns([3, 1])
-    query = c1.text_input("Stock name or ticker", placeholder="e.g., RELIANCE.NS, TCS.NS, Apple, Nvidia")
-    submitted = c2.form_submit_button("Start AI", use_container_width=True)
-
-if submitted and query.strip():
-    ticker, name = resolve_ticker(query.strip())
-    st.session_state.active_ticker = ticker
-    st.session_state.active_name = name
-
-auto_refresh = st.toggle("Auto-refresh live prices every 60 seconds", value=False)
-run_every = "60s" if auto_refresh else None
-
-# --- Live Prediction Dashboard ---
-if st.session_state.active_ticker:
-    ticker = st.session_state.active_ticker
-    name = st.session_state.active_name
-
-    with st.spinner(f"Training 5 intraday AIs on 60 days of 5-min data for {name} ({ticker})..."):
+if scan and tickers:
+    bar = st.progress(0.0, "Downloading prices...")
+    results, skipped = {}, []
+    try:
+        prices = download(tickers)
+    except Exception as e:
+        st.error(f"Price download failed: {e}. Try again in a few minutes.")
+        st.stop()
+    for i, t in enumerate(tickers, 1):
+        bar.progress(i / len(tickers), f"Modelling {t} ({i}/{len(tickers)})")
         try:
-            bundle = train_intraday_models(ticker)
+            df = completed_bars(prices[t], t)
+            res = score_ticker(df, horizon, gain_pct / 100)
+            if res is None:
+                skipped.append(f"{t} (not enough history or classes)")
+            else:
+                res.update(price=float(prices[t]["Close"].iloc[-1]), history=prices[t].tail(300))
+                results[t] = res
         except Exception as e:
-            st.error(str(e))
-            st.stop()
+            skipped.append(f"{t} ({type(e).__name__})")
+    bar.empty()
+    st.session_state.scan = {"settings": settings, "results": results, "skipped": skipped,
+                             "time": datetime.now(ZoneInfo("Asia/Kolkata"))}
 
-    @st.fragment(run_every=run_every)
-    def live_panel():
-        top_left, top_right = st.columns([3, 1])
-        top_left.subheader(f"{name} ({ticker})")
-        if top_right.button("🔄 Refresh Now", use_container_width=True):
-            st.rerun(scope="fragment")
+state = st.session_state.get("scan")
+if not state:
+    st.info("Choose your settings, then select Scan Live Market.")
+    st.stop()
+if state["settings"] != settings:
+    st.info("Watchlist, target or horizon changed. Scan again to update.")
+    st.stop()
+if state["skipped"]:
+    st.caption("Skipped: " + ", ".join(state["skipped"]))
+results = state["results"]
+if not results:
+    st.error("No tickers could be scored. Check the symbols and your connection.")
+    st.stop()
 
-        try:
-            live_df, latest_price, latest_ts, age_mins, preds = predict_from_live(ticker, bundle)
-        except Exception as e:
-            st.error(str(e))
-            return
+ranked = sorted(results, key=lambda t: results[t]["prob"], reverse=True)
+passing = [t for t in ranked if results[t]["prob"] >= min_prob]
+shown = passing or ranked[:5]
 
-        sym = bundle["sym"]
-        ts_str = latest_ts.strftime("%d %b %Y, %I:%M %p")
-        status_note = "🟢 Market active" if age_mins <= 20 else "⏸️ Market closed or delayed feed"
-        st.caption(f"Latest 5-min candle: **{ts_str}**  |  {status_note}")
+news = {}
+if passing:
+    with st.spinner("Scoring news for the top candidates..."):
+        for t in passing[:top_n]:
+            try:
+                news[t] = news_sentiment(t)
+            except Exception as e:
+                st.warning(f"News check failed for {t}: {e}")
+    st.subheader(f"{len(passing)} stocks meet your criteria")
+else:
+    st.subheader("No stocks currently meet your criteria")
+    st.write("These are the 5 closest candidates. They are below your threshold.")
 
-        st.metric("Current / Latest Price", f"{sym}{latest_price:,.2f}")
+rows = []
+for t in shown:
+    r, s = results[t], test_stats(results[t], min_prob, horizon)
+    if t in news:
+        sentiment, status = describe(news[t][0])
+    else:
+        sentiment, status = "Not checked", "Technical only" if passing else "Below threshold"
+    rows.append({
+        "Ticker": t,
+        "Last Price": r["price"],
+        f"P(≥{gain_pct:g}% gain) %": 100 * r["prob"],
+        "Test Precision %": 100 * s["precision"],
+        "Test Base Rate %": 100 * s["base_rate"],
+        "Signal Count": s["signals"],
+        "Non-overlapping": s["episodes"],
+        "News Sentiment": sentiment,
+        "Status": status,
+        "Features As Of": r["as_of"],
+    })
 
-        # Show all 5 timeframe cards
-        cols = st.columns(len(preds))
-        for col, p in zip(cols, preds):
-            col.metric(
-                label=p["horizon"],
-                value=f"{sym}{p['price']:,.2f}",
-                delta=f"{p['pct']:+.2%} ({p['direction']})"
-            )
+table = pd.DataFrame(rows)
+formats = {c: st.column_config.NumberColumn(format="%.1f") for c in table.columns if "%" in c}
+formats["Last Price"] = st.column_config.NumberColumn(format="%.2f")
+event = st.dataframe(table, width="stretch", hide_index=True, column_config=formats,
+                     on_select="rerun", selection_mode="single-row")
+st.caption(
+    f"Scanned {state['time']:%d %b %Y %H:%M IST}. Precision: share of held-out days at or above "
+    f"{min_prob:.0%} where the target was reached within {horizon} days (blank means no signals). "
+    "Compare it with the base rate. Fewer than 10 non-overlapping signals is weak evidence. "
+    "Precision comes from a model trained on the first 80%; the live model uses all labelled data.")
 
-        # Clean summary table
-        table_df = pd.DataFrame([
-            {
-                "Timeframe": p["horizon"],
-                "Predicted Price": f"{sym}{p['price']:,.2f}",
-                "Expected Move": f"{p['pct']:+.2%}",
-                "Signal": p["direction"],
-                "Confidence": f"{p['conf']:.1f}%",
-            }
-            for p in preds
-        ])
-        st.dataframe(table_df, use_container_width=True, hide_index=True)
+for t in news:
+    if news[t][0] is not None and news[t][0] < -0.15:
+        st.warning(f"{t}: Technical signal bullish, but news sentiment is negative.")
 
-        # Plot last 3 hours of 5-min candles + forecast curve
-        recent = live_df["Close"].tail(36)
-        naive_idx = recent.index.tz_localize(None)
-        last_t = naive_idx[-1]
+selected = event.selection.rows
+ticker = shown[selected[0] if selected and selected[0] < len(shown) else 0]
+st.subheader(ticker)
+hist = results[ticker]["history"]
+view = hist.tail(180)
+fig = go.Figure(go.Candlestick(x=view.index, open=view["Open"], high=view["High"],
+                               low=view["Low"], close=view["Close"], name="Price"))
+for n in (20, 50):
+    fig.add_scatter(x=view.index, y=hist["Close"].rolling(n).mean().tail(180), name=f"SMA {n}")
+last_close = results[ticker]["price"]
+fig.add_hline(y=last_close * (1 + gain_pct / 100), line_dash="dash",
+              annotation_text=f"+{gain_pct:g}% from last price")
+fig.update_layout(height=500, xaxis_rangeslider_visible=False, margin=dict(l=0, r=0, t=20, b=0))
+st.plotly_chart(fig, width="stretch")
 
-        pred_map = {p["horizon"]: p["price"] for p in preds}
-        f_times = [last_t]
-        f_prices = [latest_price]
-        for label, _, mins in HORIZONS:
-            if label in pred_map:
-                f_times.append(last_t + pd.Timedelta(minutes=mins))
-                f_prices.append(pred_map[label])
-
-        fig, ax = plt.subplots(figsize=(9, 4))
-        ax.plot(naive_idx, recent.values, marker="o", markersize=3, label="Recent 5-min Prices")
-        ax.plot(f_times, f_prices, linestyle="--", marker="o", color="orange", linewidth=2, label="AI Forecast (+10m to +3h)")
-
-        if "Closing Price" in pred_map:
-            ax.axhline(
-                pred_map["Closing Price"], linestyle=":", color="green", linewidth=1.8,
-                label=f"Est. Closing Price: {sym}{pred_map['Closing Price']:,.2f}"
-            )
-
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
-        ax.set_ylabel(f"Price ({bundle['curr'] or 'Currency'})")
-        ax.legend()
-        ax.grid(True, alpha=0.3)
-        fig.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
-
-        st.caption("Educational estimate only — short-term intraday moves are noisy and not financial advice.")
-
-    live_panel()
+if ticker in news:
+    score, items = news[ticker]
+    if items:
+        st.write(f"Average news score: {score:+.2f} (-1 bearish, +1 bullish)")
+        headlines = pd.DataFrame(items)[["score", "title", "source", "link"]]
+        st.dataframe(headlines.sort_values("score"), width="stretch", hide_index=True,
+                     column_config={"link": st.column_config.LinkColumn(display_text="Open")})
+    else:
+        st.write("No headlines found from the past 7 days.")
+else:
+    st.write("News is scored only for the top passing stocks.")
